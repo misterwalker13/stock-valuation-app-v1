@@ -50,6 +50,15 @@ type ApiErrorBody = {
   };
 };
 
+type AuthHeaders = { Authorization: string };
+
+type DashboardReadOptions = { headers?: AuthHeaders; signal?: AbortSignal };
+
+type WatchlistPayload = {
+  watchlists?: Watchlist[];
+  limits?: { watchlist_refresh_seconds?: number };
+};
+
 type Notice = {
   tone: "info" | "success" | "warning" | "error";
   text: string;
@@ -57,6 +66,22 @@ type Notice = {
 
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000";
+
+// Keep authenticated dashboard reads out of shared/browser caches. A longer
+// bounded timeout accommodates Render’s measured free-instance cold start.
+async function readDashboardResponse(path: string, headers: AuthHeaders, signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(120_000);
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    headers,
+    cache: "no-store",
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  });
+  const data = await response.json().catch(() => null);
+  if (response.ok && data === null) {
+    throw new Error("The server returned an unexpected response. Please try again.");
+  }
+  return { response, data: data ?? {} };
+}
 
 function parseCsvRows(csvText: string) {
   const rows: string[][] = [];
@@ -192,6 +217,9 @@ function estimateRemainingTime(job: RefreshJob) {
 export default function Home() {
   const router = useRouter();
   const [isAuthChecking, setIsAuthChecking] = useState(true);
+  const [initialLoadAttempt, setInitialLoadAttempt] = useState(0);
+  const [initialLoadError, setInitialLoadError] = useState<string | null>(null);
+  const [isSlowConnection, setIsSlowConnection] = useState(false);
 
   const [watchlists, setWatchlists] = useState<Watchlist[]>([]);
   const [selectedWatchlistId, setSelectedWatchlistId] = useState("");
@@ -238,39 +266,31 @@ export default function Home() {
     return false;
   }, [router]);
 
-  const watchlistQuery = useCallback((watchlistId: string) => {
-    return watchlistId ? `ticker_list_id=${encodeURIComponent(watchlistId)}&` : "";
-  }, []);
-
-  const loadTickers = useCallback(async (watchlistId: string) => {
-    const headers = await getAuthHeaders();
-    const response = await fetch(
-      `${API_BASE_URL}/tickers?${watchlistQuery(watchlistId)}timestamp=${Date.now()}`,
-      { headers }
-    );
-    const data = await response.json();
+  const loadTickers = useCallback(async (watchlistId: string, options: DashboardReadOptions = {}) => {
+    const headers = options.headers ?? await getAuthHeaders();
+    const path = `/tickers${watchlistId ? `?ticker_list_id=${encodeURIComponent(watchlistId)}` : ""}`;
+    const { response, data } = await readDashboardResponse(path, headers, options.signal);
+    if (options.signal?.aborted) return false;
 
     if (!response.ok) {
       await handleApiAuthError(response, data);
-      return;
+      return false;
     }
 
     setTickers(data.tickers ?? []);
     setTickerText((data.tickers ?? []).map((item: TickerItem) => item.ticker).join("\n"));
-  }, [getAuthHeaders, handleApiAuthError, watchlistQuery]);
+    return true;
+  }, [getAuthHeaders, handleApiAuthError]);
 
-  const loadResults = useCallback(async (watchlistId: string) => {
-    const headers = await getAuthHeaders();
-    const response = await fetch(
-      `${API_BASE_URL}/valuation-results?${watchlistQuery(watchlistId)}timestamp=${Date.now()}`,
-      { headers }
-    );
-
-    const data = await response.json();
+  const loadResults = useCallback(async (watchlistId: string, options: DashboardReadOptions = {}) => {
+    const headers = options.headers ?? await getAuthHeaders();
+    const path = `/valuation-results${watchlistId ? `?ticker_list_id=${encodeURIComponent(watchlistId)}` : ""}`;
+    const { response, data } = await readDashboardResponse(path, headers, options.signal);
+    if (options.signal?.aborted) return false;
 
     if (!response.ok) {
       await handleApiAuthError(response, data);
-      return;
+      return false;
     }
 
     const valuationResults = data.results ?? [];
@@ -283,18 +303,10 @@ export default function Home() {
       .reverse();
 
     setLastRefreshed(refreshedDates[0] ?? null);
-  }, [getAuthHeaders, handleApiAuthError, watchlistQuery]);
+    return true;
+  }, [getAuthHeaders, handleApiAuthError]);
 
-  const loadWatchlists = useCallback(async (preferredWatchlistId = "") => {
-    const headers = await getAuthHeaders();
-    const response = await fetch(`${API_BASE_URL}/watchlists`, { headers });
-    const data = await response.json();
-
-    if (!response.ok) {
-      await handleApiAuthError(response, data);
-      return "";
-    }
-
+  const applyWatchlists = useCallback((data: WatchlistPayload, preferredWatchlistId = "") => {
     const loadedWatchlists = data.watchlists ?? [];
     const defaultWatchlist = loadedWatchlists.find((watchlist: Watchlist) => watchlist.is_default);
     const preferredWatchlist = loadedWatchlists.find(
@@ -307,7 +319,17 @@ export default function Home() {
     setWatchlistRefreshSeconds(data.limits?.watchlist_refresh_seconds ?? 60);
 
     return activeWatchlistId;
-  }, [getAuthHeaders, handleApiAuthError]);
+  }, []);
+
+  const loadWatchlists = useCallback(async (preferredWatchlistId = "") => {
+    const headers = await getAuthHeaders();
+    const { response, data } = await readDashboardResponse("/watchlists", headers);
+    if (!response.ok) {
+      await handleApiAuthError(response, data);
+      return "";
+    }
+    return applyWatchlists(data, preferredWatchlistId);
+  }, [applyWatchlists, getAuthHeaders, handleApiAuthError]);
 
   async function saveTickers() {
     const rawTickers = tickerText.split("\n");
@@ -381,17 +403,42 @@ export default function Home() {
     });
     const activeWatchlistId = data.watchlist.id;
     setSelectedWatchlistId(activeWatchlistId);
-    await loadWatchlists(activeWatchlistId);
-    await loadTickers(activeWatchlistId);
-    await loadResults(activeWatchlistId);
+    setTickers([]);
+    setTickerText("");
+    setResults([]);
+    setLastRefreshed(null);
+    try {
+      setIsDashboardLoading(true);
+      setDashboardLoadLabel("Loading your new watchlist...");
+      setDashboardLoadProgress(40);
+      const loaded = await Promise.allSettled([loadWatchlists(activeWatchlistId), loadTickers(activeWatchlistId), loadResults(activeWatchlistId)]);
+      if (loaded.some((result) => result.status === "rejected" || !result.value)) throw new Error("Watchlist load failed.");
+    } catch {
+      setInitialLoadError("The watchlist was created, but the dashboard could not load it. Try again.");
+    } finally {
+      setIsDashboardLoading(false);
+    }
   }
 
   async function handleWatchlistChange(event: ChangeEvent<HTMLSelectElement>) {
     const watchlistId = event.target.value;
     setSelectedWatchlistId(watchlistId);
     setNotice(null);
-    await loadTickers(watchlistId);
-    await loadResults(watchlistId);
+    setTickers([]);
+    setTickerText("");
+    setResults([]);
+    setLastRefreshed(null);
+    setIsDashboardLoading(true);
+    setDashboardLoadLabel("Loading the selected watchlist...");
+    setDashboardLoadProgress(40);
+    try {
+      const loaded = await Promise.allSettled([loadTickers(watchlistId), loadResults(watchlistId)]);
+      if (loaded.some((result) => result.status === "rejected" || !result.value)) throw new Error("Watchlist load failed.");
+    } catch {
+      setInitialLoadError("Unable to load this watchlist. Try again.");
+    } finally {
+      setIsDashboardLoading(false);
+    }
   }
 
   async function handleLogout() {
@@ -482,9 +529,14 @@ export default function Home() {
         });
       }
     }
-    await loadResults(watchlistId);
-    setIsRefreshing(false);
-    setRefreshJob(null);
+    try {
+      await loadResults(watchlistId);
+    } catch {
+      setNotice({ tone: "error", text: "Unable to retrieve updated valuation results. Try reloading the dashboard; your previous results are retained." });
+    } finally {
+      setIsRefreshing(false);
+      setRefreshJob(null);
+    }
   }
 
   async function handleCsvUpload(event: ChangeEvent<HTMLInputElement>) {
@@ -515,47 +567,74 @@ export default function Home() {
   }
 
   useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const slowTimer = window.setTimeout(() => setIsSlowConnection(true), 3000);
+
     async function checkAuthAndLoadData() {
-      const headers = await getAuthHeaders();
-      const response = await fetch(`${API_BASE_URL}/me`, { headers });
-      const data = await response.json();
+      try {
+        const headers = await getAuthHeaders();
+        if (signal.aborted) return;
 
-      if (!response.ok) {
-        await handleApiAuthError(response, data);
-        return;
-      }
-
-      setWatchlistRefreshSeconds(data.refresh_limits?.watchlist_seconds ?? 60);
-      setIsAdmin(Boolean(data.is_admin));
-      setIsAuthChecking(false);
-      setIsDashboardLoading(true);
-      setDashboardLoadProgress(10);
-      setDashboardLoadLabel("Loading watchlists...");
-
-      const activeWatchlistId = await loadWatchlists();
-      setDashboardLoadProgress(40);
-
-      if (activeWatchlistId) {
-        setDashboardLoadLabel("Loading tickers and valuation results...");
-        await Promise.all([
-          loadTickers(activeWatchlistId).then(() => {
-            setDashboardLoadProgress((progress) => Math.max(progress, 70));
-          }),
-          loadResults(activeWatchlistId).then(() => {
-            setDashboardLoadProgress((progress) => Math.max(progress, 90));
-          }),
+        // Both endpoints independently enforce app-user authorization. Start
+        // them together, but do not display protected data until /me succeeds.
+        const [me, watchlistResponse] = await Promise.all([
+          readDashboardResponse("/me", headers, signal),
+          readDashboardResponse("/watchlists", headers, signal),
         ]);
-      }
+        if (signal.aborted) return;
 
-      setDashboardLoadLabel("Dashboard ready.");
-      setDashboardLoadProgress(100);
-      window.setTimeout(() => {
+        for (const result of [me, watchlistResponse]) {
+          if (!result.response.ok) {
+            await handleApiAuthError(result.response, result.data);
+            throw new Error("Unable to load the dashboard. Please try again.");
+          }
+        }
+
+        setWatchlistRefreshSeconds(me.data.refresh_limits?.watchlist_seconds ?? 60);
+        setIsAdmin(Boolean(me.data.is_admin));
+        setIsAuthChecking(false);
+        setIsDashboardLoading(true);
+        setDashboardLoadProgress(40);
+        setDashboardLoadLabel("Loading tickers and valuation results...");
+
+        const activeWatchlistId = applyWatchlists(watchlistResponse.data);
+        if (activeWatchlistId) {
+          const [tickersLoaded, resultsLoaded] = await Promise.all([
+            loadTickers(activeWatchlistId, { headers, signal }).then((loaded) => {
+              if (loaded && !signal.aborted) setDashboardLoadProgress((progress) => Math.max(progress, 70));
+              return loaded;
+            }),
+            loadResults(activeWatchlistId, { headers, signal }).then((loaded) => {
+              if (loaded && !signal.aborted) setDashboardLoadProgress((progress) => Math.max(progress, 90));
+              return loaded;
+            }),
+          ]);
+          if (!tickersLoaded || !resultsLoaded) throw new Error("Unable to load the saved watchlist and results. Please try again.");
+        }
+
+        if (signal.aborted) return;
+        setDashboardLoadProgress(100);
+        setDashboardLoadLabel("Dashboard ready.");
         setIsDashboardLoading(false);
-      }, 400);
+      } catch (error) {
+        if (signal.aborted) return;
+        controller.abort();
+        setInitialLoadError(error instanceof Error && error.name === "TimeoutError"
+          ? "The server took too long to respond. Try again; it may have finished waking up."
+          : "Unable to load the dashboard. Check your connection and try again.");
+        setIsDashboardLoading(false);
+      } finally {
+        window.clearTimeout(slowTimer);
+      }
     }
 
-    checkAuthAndLoadData();
-  }, [getAuthHeaders, handleApiAuthError, loadResults, loadTickers, loadWatchlists]);
+    void checkAuthAndLoadData();
+    return () => {
+      controller.abort();
+      window.clearTimeout(slowTimer);
+    };
+  }, [initialLoadAttempt, getAuthHeaders, handleApiAuthError, applyWatchlists, loadResults, loadTickers]);
 
   function formatLastRefreshed(value: string | null) {
     if (!value) {
@@ -584,10 +663,24 @@ export default function Home() {
     return watchlists.find((watchlist) => watchlist.id === selectedWatchlistId)?.name ?? "this watchlist";
   }
 
-  if (isAuthChecking) {
+  if (isAuthChecking || initialLoadError) {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-slate-100 text-slate-900">
-        <p className="text-sm font-medium">Checking access...</p>
+      <main className="flex min-h-screen items-center justify-center bg-slate-100 p-6 text-slate-900">
+        <section className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-sm" aria-live="polite">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Triton</p>
+          <h1 className="mt-2 text-xl font-semibold">{initialLoadError ? "Dashboard unavailable" : "Connecting to your dashboard"}</h1>
+          <p className="mt-2 text-sm text-slate-600">{initialLoadError ?? (isSlowConnection
+            ? "The server may be waking up after inactivity. Your saved results will load once it is ready; no refresh is being started."
+            : "Verifying access and loading your watchlists…")}</p>
+          {!initialLoadError && <div className="mt-4 h-2 overflow-hidden rounded-full bg-slate-100" role="status" aria-label="Loading dashboard"><div className="h-full w-1/3 animate-pulse rounded-full bg-green-600" /></div>}
+          {initialLoadError && <button type="button" className="mt-4 rounded-lg bg-green-700 px-4 py-2 text-sm font-semibold text-white hover:bg-green-800" onClick={() => {
+            setInitialLoadError(null);
+            setIsAuthChecking(true);
+            setIsSlowConnection(false);
+            setInitialLoadAttempt((attempt) => attempt + 1);
+          }}>Try again</button>}
+          <Link href="/login" className="mt-4 block text-sm text-slate-600 underline">Return to sign in</Link>
+        </section>
       </main>
     );
   }
@@ -676,7 +769,7 @@ export default function Home() {
             <select
               value={selectedWatchlistId}
               onChange={handleWatchlistChange}
-              disabled={isDashboardLoading}
+              disabled={isDashboardLoading || isRefreshing}
               className="w-full rounded-lg border border-slate-300 bg-white p-2 text-sm"
             >
               {watchlists.map((watchlist) => (
@@ -694,14 +787,14 @@ export default function Home() {
                 type="text"
                 value={newWatchlistName}
                 onChange={(event) => setNewWatchlistName(event.target.value)}
-                disabled={isDashboardLoading || watchlists.length >= 2}
+                disabled={isDashboardLoading || isRefreshing || watchlists.length >= 2}
                 className="w-full rounded-lg border border-slate-300 p-2 text-sm disabled:bg-slate-100"
                 placeholder={watchlists.length >= 2 ? "2 watchlist limit reached" : "Watchlist name"}
               />
             </label>
             <button
               type="submit"
-              disabled={isDashboardLoading || watchlists.length >= 2 || !newWatchlistName.trim()}
+              disabled={isDashboardLoading || isRefreshing || watchlists.length >= 2 || !newWatchlistName.trim()}
               className="self-end rounded-lg bg-green-700 px-4 py-2 text-sm font-semibold text-white hover:bg-green-800 disabled:cursor-not-allowed disabled:opacity-50"
             >
               Add
@@ -805,6 +898,7 @@ export default function Home() {
                         <td className="p-3 font-semibold">
                           <Link
                             href={`/ticker?ticker=${encodeURIComponent(row.ticker)}&ticker_list_id=${encodeURIComponent(selectedWatchlistId)}`}
+                            prefetch={false}
                             className="underline-offset-2 hover:underline"
                           >
                             {row.ticker}
