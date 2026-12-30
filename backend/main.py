@@ -851,7 +851,7 @@ def require_app_user(token: str = Depends(get_bearer_token)) -> Dict[str, Any]:
 
     profile_response = (
         supabase.table("profiles")
-        .select("user_id, email, role, newsletter_opted_in, display_name")
+        .select("user_id, email, role, newsletter_opted_in, display_name, research_only")
         .eq("user_id", user.id)
         .limit(1)
         .execute()
@@ -862,7 +862,7 @@ def require_app_user(token: str = Depends(get_bearer_token)) -> Dict[str, Any]:
 
     profile = profile_response.data[0]
 
-    if profile["role"] not in APP_ROLES:
+    if profile.get("research_only") or profile["role"] not in APP_ROLES:
         raise HTTPException(status_code=403, detail="Profile not authorized.")
 
     return profile
@@ -1207,10 +1207,23 @@ def signup(request: SignupRequest):
     supabase.table("profiles").update({
         "email": normalized["email"],
         "role": "member",
+        "research_only": False,
         "newsletter_opted_in": request.newsletter_opted_in,
         "newsletter_opted_in_at": newsletter_opted_in_at,
         "invite_code_id": invite["id"],
     }).eq("user_id", created_user.id).execute()
+
+    # Safe on either side of the phased Auth trigger migration: the legacy
+    # trigger already provisions a default list; the reader trigger does not.
+    existing_default = (
+        supabase.table("ticker_lists").select("id")
+        .eq("user_id", created_user.id).eq("is_default", True)
+        .limit(1).execute()
+    )
+    if not existing_default.data:
+        supabase.table("ticker_lists").insert({
+            "user_id": created_user.id, "name": "Default", "is_default": True,
+        }).execute()
 
     redeem_invite_code(supabase, invite)
 
